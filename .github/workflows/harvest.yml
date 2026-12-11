@@ -1,0 +1,160 @@
+name: Panen Korpus OJS
+
+# Panen penuh jurnal OJS Indonesia untuk korpus plagiasi VeriKim.
+# Satu job = satu shard (atomik per domain, lihat harvest/sharding.py).
+# Fase metadata dulu (semua shard), lalu fase pdf memakai artifact
+# metadata dari run tersebut. Shard yang belum selesai (summary
+# complete=false) di-dispatch ulang dengan prev_run_id = run terakhir
+# shard itu supaya checkpoint-nya dilanjutkan, bukan diulang dari nol.
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: "Fase panen"
+        type: choice
+        options: [metadata, pdf]
+        required: true
+      num_shards:
+        description: "Total shard (jangan diubah di tengah satu putaran panen)"
+        default: "40"
+        required: true
+      shard_start:
+        description: "Shard pertama yang dijalankan (inklusif)"
+        default: "0"
+        required: true
+      shard_end:
+        description: "Shard terakhir yang dijalankan (inklusif)"
+        default: "39"
+        required: true
+      max_parallel:
+        description: "Job paralel maksimum"
+        default: "20"
+        required: true
+      metadata_run_id:
+        description: "Fase pdf: run ID fase metadata (artifact metadata-shard-N diambil dari sana)"
+        default: ""
+        required: false
+      prev_run_id:
+        description: "Resume: run ID sebelumnya untuk melanjutkan checkpoint shard yang sama"
+        default: ""
+        required: false
+      max_records:
+        description: "Fase metadata: maks record per jurnal"
+        default: "1000"
+        required: false
+      time_budget_min:
+        description: "Anggaran waktu skrip per job (menit, di bawah batas 6 jam)"
+        default: "320"
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - id: plan
+        shell: python
+        run: |
+          import json, os
+          start = int("${{ inputs.shard_start }}")
+          end = int("${{ inputs.shard_end }}")
+          shards = list(range(start, end + 1))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"shards={json.dumps(shards)}\n")
+          print("Shards:", shards)
+
+  harvest:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pasang dependensi
+        run: |
+          pip install -r requirements.txt
+          if [ "${{ inputs.phase }}" = "pdf" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq poppler-utils
+          fi
+
+      # Resume: ambil checkpoint shard ini dari run sebelumnya bila ada.
+      # continue-on-error karena shard yang belum pernah jalan tidak
+      # punya artifact.
+      - name: Ambil checkpoint sebelumnya (resume)
+        if: inputs.prev_run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.phase == 'metadata' && 'metadata' || 'texts' }}-shard-${{ matrix.shard }}
+          path: out/${{ inputs.phase == 'metadata' && 'metadata' || 'texts' }}-shard-${{ matrix.shard }}
+          run-id: ${{ inputs.prev_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Ambil metadata shard (fase pdf)
+        if: inputs.phase == 'pdf'
+        uses: actions/download-artifact@v4
+        with:
+          name: metadata-shard-${{ matrix.shard }}
+          path: out/metadata-shard-${{ matrix.shard }}
+          run-id: ${{ inputs.metadata_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Jalankan panen shard ${{ matrix.shard }} (fase ${{ inputs.phase }})
+        run: |
+          set -o pipefail
+          if [ "${{ inputs.phase }}" = "metadata" ]; then
+            mkdir -p out/metadata-shard-${{ matrix.shard }}
+            python -m harvest.harvest_metadata \
+              --journals data/journals_ojs.csv \
+              --shard ${{ matrix.shard }} \
+              --num-shards ${{ inputs.num_shards }} \
+              --out out/metadata-shard-${{ matrix.shard }} \
+              --max-records ${{ inputs.max_records }} \
+              --time-budget-min ${{ inputs.time_budget_min }} \
+              2>&1 | tee out/metadata-shard-${{ matrix.shard }}/harvest.log
+          else
+            mkdir -p out/texts-shard-${{ matrix.shard }}
+            python -m harvest.download_pdfs \
+              --metadata-dir out/metadata-shard-${{ matrix.shard }} \
+              --out out/texts-shard-${{ matrix.shard }} \
+              --time-budget-min ${{ inputs.time_budget_min }} \
+              2>&1 | tee out/texts-shard-${{ matrix.shard }}/download.log
+          fi
+
+      - name: Ringkasan ke step summary
+        if: always()
+        run: |
+          d="out/${{ inputs.phase == 'metadata' && 'metadata' || 'texts' }}-shard-${{ matrix.shard }}"
+          echo "## Shard ${{ matrix.shard }} — fase ${{ inputs.phase }}" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "$d/summary.json" ]; then
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat "$d/summary.json" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "summary.json tidak ada (job gagal sebelum selesai)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Unggah hasil shard sebagai artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.phase == 'metadata' && 'metadata' || 'texts' }}-shard-${{ matrix.shard }}
+          path: out/${{ inputs.phase == 'metadata' && 'metadata' || 'texts' }}-shard-${{ matrix.shard }}
+          retention-days: 90
+          if-no-files-found: warn
