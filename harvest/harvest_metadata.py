@@ -82,7 +82,7 @@ class Checkpoint:
         self._af.close()
 
 
-def harvest_journal(row, sess, max_records, from_date):
+def harvest_journal(row, sess, max_records, from_date, until_date=""):
     title, url = row["title"], row["url"]
     endpoint = row.get("oai_endpoint") or ""
     res = dict(
@@ -118,12 +118,14 @@ def harvest_journal(row, sess, max_records, from_date):
                 res["identify_status"] = "http_200_bukan_xml"
         # ListRecords: from=<from_date>, fallback tanpa from bila kosong
         modes = []
-        if from_date:
-            modes.append((f"from{from_date[:4]}",
-                          {"verb": "ListRecords", "metadataPrefix": "oai_dc",
-                           "from": from_date}))
-        modes.append(("semua", {"verb": "ListRecords",
-                                "metadataPrefix": "oai_dc"}))
+        if from_date or until_date:
+            params = {"verb": "ListRecords", "metadataPrefix": "oai_dc"}
+            if from_date: params["from"] = from_date
+            if until_date: params["until"] = until_date
+            modes.append((f"rentang{from_date}_{until_date}", params))
+        if not until_date:
+            modes.append(("semua", {"verb": "ListRecords",
+                                    "metadataPrefix": "oai_dc"}))
         max_pages = max(6, max_records // 50 + 2)
         for mode, params in modes:
             token, pages = None, 0
@@ -187,6 +189,7 @@ def main():
     ap.add_argument("--max-records", type=int, default=1000,
                     help="maks record per jurnal (default 1000)")
     ap.add_argument("--from-date", default="2021-01-01")
+    ap.add_argument("--until-date", default="")
     ap.add_argument("--workers", type=int, default=8,
                     help="paralel antar-domain (default 8)")
     ap.add_argument("--time-budget-min", type=float, default=320,
@@ -232,7 +235,7 @@ def main():
                     f"sisa jurnal domain ini belum dikerjakan")
                 return
             res, articles = harvest_journal(row, sess, args.max_records,
-                                            args.from_date)
+                                            args.from_date, args.until_date)
             ckpt.write_journal(res, articles)
             with stats_lock:
                 stats["attempted"] += 1
@@ -270,6 +273,7 @@ def main():
         "wall_seconds_this_run": round(time.time() - t0, 1),
         "max_records_per_journal": args.max_records,
         "from_date": args.from_date,
+        "until_date": args.until_date,
     }
     with open(os.path.join(args.out, "summary.json"), "w",
               encoding="utf-8") as f:
