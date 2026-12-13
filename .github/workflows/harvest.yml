@@ -43,6 +43,24 @@ on:
         description: "Fase metadata: maks record per jurnal"
         default: "1000"
         required: false
+      from_date:
+        description: "Fase metadata: OAI from (YYYY-MM-DD)"
+        default: "2021-01-01"
+        required: false
+      until_date:
+        description: "Fase metadata: OAI until (YYYY-MM-DD, kosong=tanpa batas)"
+        default: ""
+        required: false
+      retry_terminal:
+        description: "Fase pdf: coba lagi status terminal 403/404"
+        type: choice
+        options: ["false", "true"]
+        default: "false"
+        required: false
+      max_articles:
+        description: "Fase pdf: maks artikel per shard run ini (0=semua)"
+        default: "0"
+        required: false
       time_budget_min:
         description: "Anggaran waktu skrip per job (menit, di bawah batas 6 jam)"
         default: "320"
@@ -126,6 +144,8 @@ jobs:
               --num-shards ${{ inputs.num_shards }} \
               --out out/metadata-shard-${{ matrix.shard }} \
               --max-records ${{ inputs.max_records }} \
+              --from-date "${{ inputs.from_date }}" \
+              --until-date "${{ inputs.until_date }}" \
               --time-budget-min ${{ inputs.time_budget_min }} \
               2>&1 | tee out/metadata-shard-${{ matrix.shard }}/harvest.log
           else
@@ -133,6 +153,9 @@ jobs:
             python -m harvest.download_pdfs \
               --metadata-dir out/metadata-shard-${{ matrix.shard }} \
               --out out/texts-shard-${{ matrix.shard }} \
+              --max-articles ${{ inputs.max_articles }} \
+              --shuffle-seed 20261213 \
+              ${{ inputs.retry_terminal == 'true' && '--retry-terminal' || '' }} \
               --time-budget-min ${{ inputs.time_budget_min }} \
               2>&1 | tee out/texts-shard-${{ matrix.shard }}/download.log
           fi
