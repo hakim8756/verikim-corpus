@@ -23,6 +23,7 @@ import argparse
 import gzip
 import json
 import os
+import random
 import subprocess
 import threading
 import time
@@ -60,7 +61,7 @@ def load_articles(metadata_dir):
 
 
 class PdfCheckpoint:
-    def __init__(self, out_dir, retry_failed=True):
+    def __init__(self, out_dir, retry_failed=True, retry_terminal=False):
         os.makedirs(os.path.join(out_dir, "texts"), exist_ok=True)
         self.out_dir = out_dir
         self.stats_path = os.path.join(out_dir, "pdf_stats.jsonl")
@@ -77,7 +78,8 @@ class PdfCheckpoint:
                     if s["status"] == "ok":
                         self.done_ok.add(s["article_key"])
                     elif (not retry_failed
-                          or s["status"].startswith(TERMINAL_PREFIXES)):
+                          or (s["status"].startswith(TERMINAL_PREFIXES)
+                              and not retry_terminal)):
                         self.done_terminal.add(s["article_key"])
         self._sf = open(self.stats_path, "a", encoding="utf-8")
 
@@ -166,13 +168,20 @@ def main():
                     help="batasi artikel run ini (0=semua; untuk uji)")
     ap.add_argument("--no-retry-failed", action="store_true",
                     help="jangan coba lagi artikel yang pernah gagal")
+    ap.add_argument("--retry-terminal", action="store_true",
+                    help="coba lagi juga status terminal (403/404/dll)")
+    ap.add_argument("--shuffle-seed", type=int, default=0,
+                    help="acak deterministik urutan todo sebelum cap")
     args = ap.parse_args()
 
     articles = load_articles(args.metadata_dir)
-    ckpt = PdfCheckpoint(args.out, retry_failed=not args.no_retry_failed)
+    ckpt = PdfCheckpoint(args.out, retry_failed=not args.no_retry_failed,
+                         retry_terminal=args.retry_terminal)
     todo = [a for a in articles
             if a["article_key"] not in ckpt.done_ok
             and a["article_key"] not in ckpt.done_terminal]
+    if args.shuffle_seed:
+        random.Random(args.shuffle_seed).shuffle(todo)
     if args.max_articles:
         todo = todo[:args.max_articles]
     log(f"Artikel ber-PDF di metadata: {len(articles)}; "
