@@ -6,10 +6,16 @@
 # Skrip lama pasang-job-plagiasi.sh BASI (worker lama) - jangan dijalankan.
 #
 # KEAMANAN:
-# - Tanpa argumen / --dry-run: HANYA verifikasi hash+sintaks+penanda patch
-#   dan cetak rencana. Tidak menulis di luar folder sementara, tidak perlu root.
+# - Tanpa argumen / --dry-run: HANYA verifikasi hash+penanda patch (+sintaks
+#   bila Node ada) dan cetak rencana. Tidak menulis di luar folder sementara,
+#   tidak perlu root, tidak menginstall apa pun.
 # - --pasang: wajib terminal interaktif + ketik PASANG persis. Backup dulu,
 #   verifikasi hash sebelum & sesudah, health-check, rollback otomatis bila gagal.
+# - Node >= 18 dicari dulu di semua lokasi existing. Bila memang tidak ada,
+#   --pasang menginstall Node LTS 26 resmi dari nodejs.org (tarball +
+#   verifikasi SHA-256 dari SHASUMS256.txt) ke /opt/verikim-node terisolasi:
+#   tanpa apt/repo baru, tanpa menimpa binary sistem/PATH, layanan existing
+#   tidak disentuh. Rollback menghapus folder Node itu lagi.
 # - --rollback /root/verikim-backup-jobplagiasi-YYYYMMDD-HHMMSS: pulihkan backup.
 # - Worker bind 127.0.0.1:20763 saja; gateway dipatch rute /jobs/plagiasi*
 #   (backup + rollback ikut gateway.py). Frontend sudah menunjuk ke sini
@@ -34,6 +40,13 @@ MODE="dry-run"
 ROLLBACK_DIR=""
 BACKUP=""
 PASANG_DIMULAI=0
+NODE_ROOT="/opt/verikim-node"
+NODE_LTS_MAJOR="26"
+NODE_BIN=""
+NODE_MAJOR=""
+NODE_PERLU_INSTALL=0
+NODE_DIR_BARU=""
+NODE_STAGING=""
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 
@@ -76,10 +89,11 @@ esac
 command -v python3 >/dev/null || gagal "python3 tidak ada"
 command -v sha256sum >/dev/null || gagal "sha256sum tidak ada"
 
-# ---------- cari Node existing (jangan install baru) ----------
+# ---------- cari Node existing dulu ----------
 # Konsol darurat root sering PATH-nya sempit: node layanan existing bisa
 # ada di nvm/volta/fnm atau hanya disebut di unit systemd, tidak di PATH.
-NODE_BIN=""
+# Install baru HANYA bila pencarian ini benar-benar kosong, dan hanya di
+# mode --pasang sesudah konfirmasi PASANG + backup (lihat pasang_node_lts).
 coba_node() { # path kandidat; terima bila executable dan >= 18
   local kandidat="$1" mayor
   [ -n "$kandidat" ] && [ -x "$kandidat" ] || return 1
@@ -122,17 +136,23 @@ cari_node() {
                   /usr/local/n/versions/node/*/bin/node; do
     coba_node "$kandidat" && return 0
   done
-  # 5. Lokasi umum
-  for kandidat in /usr/local/bin/node /usr/bin/node /usr/bin/nodejs \
+  # 5. Lokasi umum + Node terisolasi hasil pemasangan skrip ini sebelumnya
+  for kandidat in $(ls -d "$NODE_ROOT"/node-v*/bin/node 2>/dev/null | sort -Vr) \
+                  /usr/local/bin/node /usr/bin/node /usr/bin/nodejs \
                   /opt/node*/bin/node /opt/*/bin/node /snap/bin/node; do
     coba_node "$kandidat" && return 0
   done
   return 1
 }
-cari_node || gagal "Node >= 18 tidak ketemu di PATH, unit systemd, proses jalan, nvm/volta/fnm/n, maupun lokasi umum (worker butuh Node >= 18); skrip ini tidak menginstall Node baru"
-case "$NODE_BIN" in *[!A-Za-z0-9/._-]*) gagal "path node tidak wajar: $NODE_BIN" ;; esac
-log "Node existing ketemu: $NODE_BIN (v$NODE_MAJOR)"
-# Node di bawah /root atau /home tidak terbaca unit bila ProtectHome=$PROTECT_HOME.
+if cari_node; then
+  case "$NODE_BIN" in *[!A-Za-z0-9/._-]*) gagal "path node tidak wajar: $NODE_BIN" ;; esac
+  log "Node existing ketemu: $NODE_BIN (v$NODE_MAJOR)"
+else
+  NODE_PERLU_INSTALL=1
+  log "Node >= 18 tidak ketemu di PATH, unit systemd, proses jalan, nvm/volta/fnm/n, maupun lokasi umum."
+  log "Mode --pasang akan menginstall Node LTS $NODE_LTS_MAJOR resmi nodejs.org ke $NODE_ROOT (terisolasi, checksum diverifikasi, rollback menghapusnya)."
+fi
+# Node di bawah /root atau /home tidak terbaca unit bila ProtectHome=true.
 case "$NODE_BIN" in /root/*|/home/*) PROTECT_HOME=false ;; *) PROTECT_HOME=true ;; esac
 
 
@@ -1163,7 +1183,9 @@ verifikasi_berkas() { # path hash ukuran label
   ukuran="$(stat -c %s "$1")"
   [ "$hash" = "$2" ] || gagal "hash $4 tidak cocok: $hash != $2 (muatan rusak/basi, jangan pasang)"
   [ "$ukuran" = "$3" ] || gagal "ukuran $4 tidak cocok: $ukuran != $3"
-  "$NODE_BIN" --check "$1" || gagal "sintaks $4 rusak"
+  if [ -n "$NODE_BIN" ]; then
+    "$NODE_BIN" --check "$1" || gagal "sintaks $4 rusak"
+  fi
   log "OK $4: $ukuran byte, sha256 $hash"
 }
 verifikasi_berkas "$TMPD/engine.js" "$ENGINE_SHA256" "$ENGINE_UKURAN" "engine.js"
@@ -1177,13 +1199,23 @@ for penanda in "pages: payload.pages" "pdf_assets_wajib" \
 done
 log "OK 4 penanda patch bayangan ada di worker tertanam"
 
-log "OK Node v$NODE_MAJOR (>= 18) di $NODE_BIN"
+if [ -n "$NODE_BIN" ]; then
+  log "OK Node v$NODE_MAJOR (>= 18) di $NODE_BIN"
+  RENCANA_NODE="  0. Node existing dipakai apa adanya: $NODE_BIN (v$NODE_MAJOR). Tidak install apa pun."
+else
+  log "Sintaks worker akan dicek sesudah Node LTS terinstall di mode --pasang."
+  RENCANA_NODE="  0. Install Node LTS $NODE_LTS_MAJOR resmi dari nodejs.org ke $NODE_ROOT
+     (tarball linux sesuai arsitektur, SHA-256 diverifikasi dari
+     SHASUMS256.txt, tanpa apt/repo/PATH sistem). Gagal/rollback =
+     folder Node itu dihapus lagi, layanan existing tidak disentuh."
+fi
 
 if [ "$MODE" = "dry-run" ]; then
   cat <<RENCANA
 
 DRY-RUN SELESAI - TIDAK ADA YANG DIPASANG/DIUBAH.
 Rencana --pasang di konsol VPS (root):
+$RENCANA_NODE
   1. Backup $APP_DIR + unit systemd + tmpfiles (bila ada)
      ke /root/verikim-backup-jobplagiasi-<tanggal-jam> (mode 700).
   2. Pasang engine.js + job-plagiasi.js terverifikasi hash di atas ke
@@ -1213,7 +1245,10 @@ if [ "$MODE" = "rollback" ]; then
 fi
 [ -t 0 ] || gagal "mode $MODE wajib terminal interaktif (konsol VPS), bukan pipe/skrip lain"
 if [ "$MODE" = "pasang" ]; then
-  printf 'Ini memasang worker BAYANGAN di VPS ini (localhost saja, belum live).\n'
+  printf 'Ini memasang worker job plagiasi di VPS ini (localhost saja, rute gateway /jobs/plagiasi*).\n'
+  if [ "$NODE_PERLU_INSTALL" = "1" ]; then
+    printf 'Node belum ada: sekalian install Node LTS %s resmi nodejs.org ke %s (terisolasi, rollback menghapusnya).\n' "$NODE_LTS_MAJOR" "$NODE_ROOT"
+  fi
   read -r -p 'Ketik PASANG persis untuk lanjut: ' JAWAB
   [ "$JAWAB" = "PASANG" ] || gagal "dibatalkan (jawaban bukan PASANG), tidak ada yang diubah"
 else
@@ -1222,7 +1257,7 @@ else
   [ "$JAWAB" = "ROLLBACK" ] || gagal "dibatalkan (jawaban bukan ROLLBACK), tidak ada yang diubah"
 fi
 [ "$(id -u)" = "0" ] || gagal "mode $MODE wajib root di konsol VPS"
-for alat in systemctl curl ss flock install awk grep stat; do
+for alat in systemctl curl ss flock install awk grep stat tar gzip uname; do
   command -v "$alat" >/dev/null || gagal "$alat tidak ada di VPS"
 done
 exec 9>"/run/verikim-job-plagiasi-pasang.lock"
@@ -1252,6 +1287,7 @@ buat_backup() {
     printf 'dibuat=%s\n' "$(date -Is)"
     printf 'app_ada=%s\nunit_ada=%s\ntmpfiles_ada=%s\ngateway_ada=%s\n' "$app_ada" "$unit_ada" "$tmpfiles_ada" "$gateway_ada"
     printf 'layanan_aktif=%s\nlayanan_enabled=%s\n' "$aktif" "$enabled"
+    printf 'node_dipasang=0\nnode_dir=\nnode_versi=\n'
     printf 'engine_sha256_baru=%s\njob_sha256_baru=%s\n' "$ENGINE_SHA256" "$JOB_SHA256"
   } > "$BACKUP/manifest.txt"
   (cd "$BACKUP" && find . -type f ! -name manifest.sha256 -exec sha256sum {} + \
@@ -1308,6 +1344,29 @@ pulihkan_backup() { # folder-backup
   else
     log "Keadaan lama dipulihkan (layanan memang tidak aktif/tidak ada sebelumnya)."
   fi
+  # Hapus Node terisolasi yang dipasang skrip ini (dari manifest backup
+  # dan/atau variabel sesi ini bila gagal di tengah install), kecuali ada
+  # unit systemd yang masih menunjuk ke binary itu.
+  local node_dir_manifest kandidat_node
+  node_dir_manifest="$(grep -E '^node_dir=' "$b/manifest.txt" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+  for kandidat_node in "$node_dir_manifest" "$NODE_DIR_BARU"; do
+    [ -n "$kandidat_node" ] || continue
+    case "$kandidat_node" in
+      "$NODE_ROOT"/node-v"$NODE_LTS_MAJOR".*-linux-x64|"$NODE_ROOT"/node-v"$NODE_LTS_MAJOR".*-linux-arm64) ;;
+      *) log "node_dir di manifest tidak wajar, tidak dihapus: $kandidat_node"; continue ;;
+    esac
+    case "$kandidat_node" in *..*) log "node_dir mengandung .., tidak dihapus: $kandidat_node"; continue ;; esac
+    if grep -rqsF "$kandidat_node/bin/node" /etc/systemd/system/ 2>/dev/null; then
+      log "Node $kandidat_node masih dipakai unit systemd, dipertahankan."
+    elif [ -d "$kandidat_node" ]; then
+      rm -rf "$kandidat_node"
+      log "Node terisolasi hasil pemasangan dihapus lagi: $kandidat_node"
+    fi
+  done
+  case "$NODE_STAGING" in
+    "$NODE_ROOT"/.staging-*) rm -rf "$NODE_STAGING" ;;
+  esac
+  rmdir "$NODE_ROOT" 2>/dev/null || true
   log "Job di tmpfs tidak dipulihkan (salinan terenkripsi TTL maks 60 menit, memang harus lenyap)."
 }
 
@@ -1320,6 +1379,77 @@ rollback_otomatis() {
     pulihkan_backup "$BACKUP" || printf 'ROLLBACK JUGA GAGAL - pulihkan manual: %s --rollback %s\n' "$0" "$BACKUP" >&2
   fi
   exit "$kode"
+}
+
+# ---------- install Node LTS resmi (hanya bila benar-benar tidak ada) ----------
+# Tarball resmi nodejs.org, versi patch terbaru garis LTS 26, SHA-256
+# diverifikasi dari SHASUMS256.txt resmi sebelum diekstrak. Terisolasi di
+# $NODE_ROOT: tanpa apt, tanpa repo baru, tanpa symlink/PATH sistem, binary
+# existing tidak ditimpa. Dipanggil hanya sesudah backup + trap rollback,
+# jadi kegagalan di sini memulihkan keadaan lama dan menghapus Node ini.
+pasang_node_lts() {
+  local arch berkas versi dasar hash_harap hash_nyata tujuan
+  case "$(uname -m)" in
+    x86_64|amd64) arch="x64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) gagal "arsitektur $(uname -m) tidak didukung tarball Node resmi skrip ini" ;;
+  esac
+  [ "$(uname -s)" = "Linux" ] || gagal "bukan Linux, berhenti"
+  if [ -r /etc/os-release ]; then
+    log "OS: $(grep -E '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"')"
+  fi
+  dasar="https://nodejs.org/dist/latest-v$NODE_LTS_MAJOR.x"
+  log "Mengunduh daftar checksum resmi $dasar/SHASUMS256.txt ..."
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 \
+    "$dasar/SHASUMS256.txt" -o "$TMPD/SHASUMS256.txt" \
+    || gagal "unduh SHASUMS256.txt dari nodejs.org gagal (jaringan/DNS?), tidak ada yang diubah selain backup"
+  berkas="$(grep -oE "node-v$NODE_LTS_MAJOR\.[0-9]+\.[0-9]+-linux-$arch\.tar\.gz" "$TMPD/SHASUMS256.txt" | head -n1 || true)"
+  [ -n "$berkas" ] || gagal "tarball linux-$arch tidak ada di SHASUMS256.txt LTS $NODE_LTS_MAJOR"
+  versi="$(printf '%s' "$berkas" | sed -E 's/^node-(v[0-9]+\.[0-9]+\.[0-9]+)-linux-.*/\1/')"
+  hash_harap="$(awk -v b="$berkas" '$2 == b {print $1}' "$TMPD/SHASUMS256.txt")"
+  [ -n "$hash_harap" ] || gagal "hash $berkas tidak ada di SHASUMS256.txt"
+  tujuan="$NODE_ROOT/node-$versi-linux-$arch"
+  if [ -e "$tujuan" ]; then
+    if coba_node "$tujuan/bin/node"; then
+      log "Node $versi sudah ada di $tujuan dan sah, dipakai apa adanya (tidak dihapus rollback)."
+      return 0
+    fi
+    gagal "$tujuan sudah ada tapi binary-nya tidak sah; tidak ditimpa, periksa manual dulu"
+  fi
+  log "Mengunduh $berkas resmi dari nodejs.org ..."
+  curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 \
+    "$dasar/$berkas" -o "$TMPD/$berkas" \
+    || gagal "unduh $berkas gagal (jaringan?), rollback otomatis"
+  hash_nyata="$(sha256sum "$TMPD/$berkas" | awk '{print $1}')"
+  [ "$hash_nyata" = "$hash_harap" ] \
+    || gagal "SHA-256 $berkas tidak cocok ($hash_nyata != $hash_harap), tarball ditolak"
+  log "OK SHA-256 $berkas cocok dengan SHASUMS256.txt resmi."
+  install -d -m 755 "$NODE_ROOT"
+  NODE_STAGING="$NODE_ROOT/.staging-$$"
+  case "$NODE_STAGING" in "$NODE_ROOT"/.staging-*) rm -rf "$NODE_STAGING" ;; *) gagal "staging tidak wajar" ;; esac
+  install -d -m 755 "$NODE_STAGING"
+  (umask 022; tar --no-same-owner -xzf "$TMPD/$berkas" -C "$NODE_STAGING" --strip-components=1) \
+    || gagal "ekstrak $berkas gagal, rollback otomatis"
+  [ -x "$NODE_STAGING/bin/node" ] || gagal "bin/node tidak ada sesudah ekstrak, rollback otomatis"
+  local versi_nyata
+  versi_nyata="$("$NODE_STAGING/bin/node" -v 2>/dev/null || true)"
+  [ "$versi_nyata" = "$versi" ] \
+    || gagal "versi node hasil ekstrak '$versi_nyata' != '$versi', rollback otomatis"
+  NODE_DIR_BARU="$tujuan"
+  mv "$NODE_STAGING" "$tujuan"
+  NODE_STAGING=""
+  coba_node "$tujuan/bin/node" || gagal "node baru di $tujuan tidak jalan, rollback otomatis"
+  [ "$NODE_MAJOR" = "$NODE_LTS_MAJOR" ] || gagal "node baru mayor $NODE_MAJOR != LTS $NODE_LTS_MAJOR, rollback otomatis"
+  PROTECT_HOME=true
+  {
+    printf 'node_dipasang=1\nnode_dir=%s\nnode_versi=%s\n' "$tujuan" "$versi"
+  } >> "$BACKUP/manifest.txt"
+  (cd "$BACKUP" && find . -type f ! -name manifest.sha256 -exec sha256sum {} + \
+     > manifest.sha256) || true
+  log "Node LTS $versi terinstall terisolasi: $NODE_BIN"
+  "$NODE_BIN" --check "$TMPD/engine.js" || gagal "sintaks engine.js rusak menurut Node baru"
+  "$NODE_BIN" --check "$TMPD/job-plagiasi.js" || gagal "sintaks job-plagiasi.js rusak menurut Node baru"
+  log "OK sintaks engine.js + job-plagiasi.js menurut Node $versi."
 }
 
 if [ "$MODE" = "rollback" ]; then
@@ -1337,7 +1467,12 @@ fi
 [ -x /usr/bin/install ] || gagal "/usr/bin/install tidak ada (dipakai ExecStartPre unit)"
 [ -d /dev/shm ] || gagal "/dev/shm tidak ada (tmpfs wajib untuk salinan terenkripsi)"
 RUANG_KB="$(df -Pk /opt 2>/dev/null | awk 'NR==2{print $4}')"
-[ "${RUANG_KB:-0}" -ge 51200 ] 2>/dev/null || gagal "ruang bebas /opt < 50 MB, berhenti"
+if [ "$NODE_PERLU_INSTALL" = "1" ]; then
+  [ "${RUANG_KB:-0}" -ge 524288 ] 2>/dev/null \
+    || gagal "ruang bebas /opt < 512 MB, tidak cukup untuk Node LTS + worker, berhenti"
+else
+  [ "${RUANG_KB:-0}" -ge 51200 ] 2>/dev/null || gagal "ruang bebas /opt < 50 MB, berhenti"
+fi
 if ss -ltn "sport = :$PORT" | grep -q ":$PORT"; then
   systemctl is-active --quiet verikim-job-plagiasi \
     || gagal "port $PORT dipakai proses lain (bukan layanan ini); selidiki dulu: ss -ltnp 'sport = :$PORT'"
@@ -1369,6 +1504,10 @@ log "Preflight OK. Belum ada yang ditulis."
 buat_backup
 trap rollback_otomatis ERR
 PASANG_DIMULAI=1
+
+if [ "$NODE_PERLU_INSTALL" = "1" ]; then
+  pasang_node_lts
+fi
 
 install -d -m 750 "$APP_DIR"
 for berkas in engine.js job-plagiasi.js; do
@@ -1469,6 +1608,7 @@ cat <<SELESAI
 
 JOB_PLAGIASI_TERpasang
   backup keadaan lama : $BACKUP
+  node                : $NODE_BIN (v$NODE_MAJOR)
   health worker       : http://127.0.0.1:$PORT/health (localhost saja)
   rute gateway        : /jobs/plagiasi* -> 127.0.0.1:$PORT (tanpa token 401)
   rollback manual     : $0 --rollback $BACKUP
