@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pasang worker job latar plagiasi VeriKim + rute gateway /jobs/plagiasi*.
-# Diregenerate 2026-12-25 dari worker/engine.js + worker/job-plagiasi.js
+# Diregenerate 2026-12-26 dari worker/engine.js + worker/job-plagiasi.js
 # terbaru (termasuk 4 patch: pages diteruskan, telemetri A/B di luar laporan,
 # gate pdf_assets_wajib, gate token_hampir_kedaluwarsa).
 # Skrip lama pasang-job-plagiasi.sh BASI (worker lama) - jangan dijalankan.
@@ -75,7 +75,66 @@ esac
 # ---------- ekstrak + verifikasi muatan tertanam (semua mode) ----------
 command -v python3 >/dev/null || gagal "python3 tidak ada"
 command -v sha256sum >/dev/null || gagal "sha256sum tidak ada"
-command -v node >/dev/null || gagal "node tidak ada (worker butuh Node >= 18)"
+
+# ---------- cari Node existing (jangan install baru) ----------
+# Konsol darurat root sering PATH-nya sempit: node layanan existing bisa
+# ada di nvm/volta/fnm atau hanya disebut di unit systemd, tidak di PATH.
+NODE_BIN=""
+coba_node() { # path kandidat; terima bila executable dan >= 18
+  local kandidat="$1" mayor
+  [ -n "$kandidat" ] && [ -x "$kandidat" ] || return 1
+  mayor="$("$kandidat" -p 'process.versions.node.split(".")[0]' 2>/dev/null)" || return 1
+  [ "${mayor:-0}" -ge 18 ] 2>/dev/null || return 1
+  NODE_BIN="$kandidat"
+  NODE_MAJOR="$mayor"
+  return 0
+}
+cari_node() {
+  local kandidat unit exe
+  # 1. PATH sesi ini
+  coba_node "$(command -v node 2>/dev/null || true)" && return 0
+  coba_node "$(command -v nodejs 2>/dev/null || true)" && return 0
+  # 2. Node yang dipakai unit systemd VeriKim/layanan lain yang sudah ada
+  for unit in /etc/systemd/system/verikim*.service \
+              /etc/systemd/system/*.service \
+              /lib/systemd/system/verikim*.service; do
+    [ -f "$unit" ] || continue
+    for kandidat in $(grep -hoE '/[A-Za-z0-9/._-]*/node(js)?([[:space:]]|$)' "$unit" 2>/dev/null | tr -d ' \t'); do
+      coba_node "$kandidat" && return 0
+    done
+  done
+  # 3. Proses node yang sedang jalan (layanan existing)
+  for exe in /proc/[0-9]*/exe; do
+    kandidat="$(readlink "$exe" 2>/dev/null || true)"
+    case "$kandidat" in */node|*/nodejs) coba_node "$kandidat" && return 0 ;; esac
+  done
+  # 4. Pengelola versi: nvm (versi tertinggi dulu), volta, fnm, n
+  for kandidat in $(ls -d /root/.nvm/versions/node/*/bin/node \
+                         /home/*/.nvm/versions/node/*/bin/node \
+                         /usr/local/nvm/versions/node/*/bin/node \
+                         ${NVM_DIR:-/nonexistent}/versions/node/*/bin/node \
+                         2>/dev/null | sort -Vr); do
+    coba_node "$kandidat" && return 0
+  done
+  for kandidat in /root/.volta/bin/node /home/*/.volta/bin/node \
+                  /root/.local/share/fnm/node-versions/*/installation/bin/node \
+                  /home/*/.local/share/fnm/node-versions/*/installation/bin/node \
+                  /usr/local/n/versions/node/*/bin/node; do
+    coba_node "$kandidat" && return 0
+  done
+  # 5. Lokasi umum
+  for kandidat in /usr/local/bin/node /usr/bin/node /usr/bin/nodejs \
+                  /opt/node*/bin/node /opt/*/bin/node /snap/bin/node; do
+    coba_node "$kandidat" && return 0
+  done
+  return 1
+}
+cari_node || gagal "Node >= 18 tidak ketemu di PATH, unit systemd, proses jalan, nvm/volta/fnm/n, maupun lokasi umum (worker butuh Node >= 18); skrip ini tidak menginstall Node baru"
+case "$NODE_BIN" in *[!A-Za-z0-9/._-]*) gagal "path node tidak wajar: $NODE_BIN" ;; esac
+log "Node existing ketemu: $NODE_BIN (v$NODE_MAJOR)"
+# Node di bawah /root atau /home tidak terbaca unit bila ProtectHome=$PROTECT_HOME.
+case "$NODE_BIN" in /root/*|/home/*) PROTECT_HOME=false ;; *) PROTECT_HOME=true ;; esac
+
 
 cat > "$TMPD/engine.b64" <<'B64ENGINE'
 H4sIAAAAAAACA+y9S3Mjx5Y/ttenKMH3SoAaBAGwKYmkWv0HSIIE3wQI8NHq6SigikARBRS6qkAS
@@ -1104,7 +1163,7 @@ verifikasi_berkas() { # path hash ukuran label
   ukuran="$(stat -c %s "$1")"
   [ "$hash" = "$2" ] || gagal "hash $4 tidak cocok: $hash != $2 (muatan rusak/basi, jangan pasang)"
   [ "$ukuran" = "$3" ] || gagal "ukuran $4 tidak cocok: $ukuran != $3"
-  node --check "$1" || gagal "sintaks $4 rusak"
+  "$NODE_BIN" --check "$1" || gagal "sintaks $4 rusak"
   log "OK $4: $ukuran byte, sha256 $hash"
 }
 verifikasi_berkas "$TMPD/engine.js" "$ENGINE_SHA256" "$ENGINE_UKURAN" "engine.js"
@@ -1118,9 +1177,7 @@ for penanda in "pages: payload.pages" "pdf_assets_wajib" \
 done
 log "OK 4 penanda patch bayangan ada di worker tertanam"
 
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-[ "$NODE_MAJOR" -ge 18 ] 2>/dev/null || gagal "Node >= 18 wajib (fetch global), terdeteksi v$NODE_MAJOR"
-log "OK Node v$NODE_MAJOR (>= 18)"
+log "OK Node v$NODE_MAJOR (>= 18) di $NODE_BIN"
 
 if [ "$MODE" = "dry-run" ]; then
   cat <<RENCANA
@@ -1278,8 +1335,6 @@ fi
 
 # ---------- preflight pasang (belum menulis apa pun) ----------
 [ -x /usr/bin/install ] || gagal "/usr/bin/install tidak ada (dipakai ExecStartPre unit)"
-NODE_BIN="$(command -v node)"
-case "$NODE_BIN" in *[!A-Za-z0-9/._-]*) gagal "path node tidak wajar: $NODE_BIN" ;; esac
 [ -d /dev/shm ] || gagal "/dev/shm tidak ada (tmpfs wajib untuk salinan terenkripsi)"
 RUANG_KB="$(df -Pk /opt 2>/dev/null | awk 'NR==2{print $4}')"
 [ "${RUANG_KB:-0}" -ge 51200 ] 2>/dev/null || gagal "ruang bebas /opt < 50 MB, berhenti"
@@ -1354,7 +1409,7 @@ CPUQuota=50%
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
-ProtectHome=true
+ProtectHome=$PROTECT_HOME
 ProtectSystem=full
 
 [Install]
